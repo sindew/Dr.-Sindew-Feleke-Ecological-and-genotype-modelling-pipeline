@@ -1,2 +1,227 @@
-# Dr.-Sindew-Feleke-Ecological-and-genotype-modelling-pipeline
-Species distribution modelling and genotype by environment modelling 
+################################################################################
+# GENOTYPE–ENVIRONMENT ASSOCIATION PIPELINE
+# LFMM2 + RDA (clean, reproducible)
+# Simulium damnosum s.l. Ethiopian MOTUs
+################################################################################
+library(vcfR)
+library(adegenet)
+library(LEA)
+library(vegan)
+library(raster)
+library(dplyr)
+library(ggplot2)
+library(ggrepel)
+library(qqplotr)
+library(cowplot)
+################################################################################
+# USER INPUTS
+################################################################################
+
+vcf_files <- c(
+  "EthioMOTU1_final.95.recode.vcf",
+  "EthioMOTU2_final.95.recode.vcf",
+  "EthioMOTU3_final.95.recode.vcf"
+)
+
+motu_names <- c("EthioMOTU1", "EthioMOTU2", "EthioMOTU3")
+
+meta <- read.csv("318SampleIs_all_coords.csv", stringsAsFactors = FALSE)
+meta <- meta %>% rename(SampleID = id, Site = site)
+
+stopifnot(exists("BioStackSn7"))
+
+################################################################################
+# OPTIONAL: FUNCTION TO ESTIMATE K (RUN ONCE PER MOTU)
+################################################################################
+
+estimate_K <- function(vcf_file, maxK = 6){
+
+  vcf2geno(vcf_file, output.file = "temp.geno")
+
+  project <- snmf(
+    "temp.geno",
+    K = 1:maxK,
+    entropy = TRUE,
+    repetitions = 3,
+    project = "new"
+  )
+
+  ce <- sapply(1:maxK, function(k){
+    summary(project, k = k)$cross.entropy
+  })
+
+  best_K <- which.min(ce)
+
+  return(list(K = best_K, ce = ce))
+}
+
+################################################################################
+# MAIN FUNCTION
+################################################################################
+
+run_GEA <- function(vcf_file, motu_name, meta, K = 2){
+
+  cat("\n====================\n")
+  cat("MOTU:", motu_name, "\n")
+  cat("====================\n")
+
+  ##############################################################################
+  # 1. Genotypes
+  ##############################################################################
+
+  vcf <- read.vcfR(vcf_file)
+  gen <- vcfR2genind(vcf)
+
+  sample_names <- indNames(gen)
+
+  geno_mat <- tab(gen, freq = FALSE, NA.method = "mean")
+
+  geno_mat <- geno_mat[, seq(1, ncol(geno_mat), 2)]
+  geno_mat <- geno_mat[, apply(geno_mat, 2, var, na.rm = TRUE) > 0]
+
+  geno_mat[is.na(geno_mat)] <- mean(geno_mat, na.rm = TRUE)
+
+  ##############################################################################
+  # 2. Metadata alignment
+  ##############################################################################
+
+  meta_sub <- meta %>%
+    filter(SampleID %in% sample_names)
+
+  meta_sub <- meta_sub[match(sample_names, meta_sub$SampleID), ]
+
+  stopifnot(identical(sample_names, meta_sub$SampleID))
+
+  ##############################################################################
+  # 3. Environmental data
+  ##############################################################################
+
+  coords <- meta_sub[, c("Lon", "Lat")]
+  env_df <- as.data.frame(raster::extract(BioStackSn7, coords))
+
+  valid <- complete.cases(env_df)
+
+  geno_mat <- geno_mat[valid, ]
+  meta_sub <- meta_sub[valid, ]
+  env_df   <- env_df[valid, ]
+
+  env_df <- as.data.frame(scale(env_df))
+
+  # remove constant variables (IMPORTANT FIX)
+  env_df <- env_df[, apply(env_df, 2, var, na.rm = TRUE) > 0]
+
+  env_matrix <- as.matrix(env_df)
+
+  ##############################################################################
+  # 4. LFMM2
+  ##############################################################################
+
+  cat("Running LFMM...\n")
+
+  lfmm_mod <- lfmm2(input = geno_mat, env = env_matrix, K = K)
+
+  lfmm_test <- lfmm2.test(lfmm_mod, geno_mat, env_matrix)
+
+  pvals <- lfmm_test$calibrated.pvalue
+
+  lfmm_results <- lapply(seq_len(ncol(pvals)), function(j){
+
+    data.frame(
+      SNP = colnames(geno_mat),
+      Env = colnames(env_df)[j],
+      P = pvals[, j]
+    )
+
+  }) %>% bind_rows()
+
+  lfmm_results$FDR <- p.adjust(lfmm_results$P, method = "fdr")
+
+  write.csv(lfmm_results,
+            paste0(motu_name, "_LFMM.csv"),
+            row.names = FALSE)
+
+  ##############################################################################
+  # 5. Manhattan plot
+  ##############################################################################
+
+  plot_df <- lfmm_results %>%
+    group_by(SNP) %>%
+    summarise(
+      P = min(P),
+      FDR = min(FDR),
+      .groups = "drop"
+    )
+
+  plot_df$Index <- seq_len(nrow(plot_df))
+  plot_df$logP <- -log10(plot_df$P)
+  plot_df$Sig <- plot_df$FDR < 0.05
+
+  p1 <- ggplot(plot_df, aes(Index, logP)) +
+    geom_point(aes(color = Sig), size = 1) +
+    geom_hline(yintercept = -log10(0.05), linetype = 2) +
+    theme_classic() +
+    labs(title = paste(motu_name, "LFMM"))
+
+  p2 <- ggplot(data.frame(p = plot_df$P), aes(sample = p)) +
+    stat_qq_band(distribution = "unif") +
+    stat_qq_line(distribution = "unif") +
+    stat_qq_point(distribution = "unif") +
+    theme_classic()
+
+  ggsave(
+    paste0(motu_name, "_LFMM.pdf"),
+    plot_grid(p1, p2, ncol = 2),
+    width = 12, height = 5
+  )
+
+  ##############################################################################
+  # 6. RDA
+  ##############################################################################
+
+  cat("Running RDA...\n")
+
+  temp <- rda(geno_mat ~ ., data = env_df)
+  vif <- vif.cca(temp)
+
+  vif[is.na(vif)] <- Inf
+  keep <- vif < 10
+
+  if(sum(keep) < 1) stop("No predictors after VIF")
+
+  env_rda <- env_df[, keep, drop = FALSE]
+
+  rda_res <- rda(geno_mat ~ ., data = env_rda)
+
+  print(anova.cca(rda_res, permutations = 999))
+  print(anova.cca(rda_res, by = "axis", permutations = 999))
+
+  site <- as.data.frame(scores(rda_res, display = "sites"))
+  site$Site <- meta_sub$Site
+
+  envv <- as.data.frame(scores(rda_res, display = "bp"))
+  envv$Var <- rownames(envv)
+
+  var_exp <- summary(rda_res)$cont$importance
+
+  p_rda <- ggplot() +
+    geom_point(data = site, aes(RDA1, RDA2, color = Site), size = 2) +
+    geom_segment(data = envv,
+                 aes(x = 0, y = 0, xend = RDA1, yend = RDA2),
+                 arrow = arrow()) +
+    geom_text_repel(data = envv, aes(RDA1, RDA2, label = Var)) +
+    theme_classic() +
+    labs(title = paste(motu_name, "RDA"))
+
+  ggsave(paste0(motu_name, "_RDA.pdf"),
+         p_rda, width = 8, height = 6)
+
+  cat("Done:", motu_name, "\n")
+}
+
+################################################################################
+# RUN PIPELINE
+################################################################################
+
+for(i in seq_along(vcf_files)){
+  run_GEA(vcf_files[i], motu_names[i], meta, K = 2)
+}
